@@ -58,7 +58,17 @@ def evaluate(x_raw: np.ndarray, x_est: np.ndarray, labels: np.ndarray, score=Non
     return res
 
 
-def optimize_loop(params, train_dataset, test_dataset, device="cuda:0"):
+def get_device():
+    if torch.cuda.is_available():
+        return "cuda:0"
+    elif torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def optimize_loop(params, train_dataset, test_dataset, device=None):
+    if device is None:
+        device = get_device()
     model_name = params.get("model")
     clear_params = {(z.replace('_' + model_name, "") if model_name in z else z): params[z] for z in params if
                     z != "model"}
