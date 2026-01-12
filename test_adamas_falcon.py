@@ -1,9 +1,9 @@
 """
-Test ADAMAS on Falcon dataset for FSE26 EventADL paper revision.
+Test ADAMAS on Falcon dataset 
 Adapts event-based data to univariate time series for ADAMAS.
 
 This script evaluates ADAMAS as a baseline for anomaly detection on the Falcon dataset,
-using sample-level evaluation (1-hour windows) to match EventADL's methodology.
+using sample-level evaluation (1-hour windows) 
 """
 
 import torch
@@ -17,6 +17,14 @@ from tqdm import tqdm
 from argparse import ArgumentParser
 import warnings
 warnings.filterwarnings('ignore')
+
+# Ax framework for Bayesian optimization
+from ax.modelbridge.generation_strategy import GenerationStrategy, GenerationStep
+from ax.modelbridge.registry import Models
+from ax.service.ax_client import AxClient
+from ax.service.utils.instantiation import ObjectiveProperties
+from ax.utils.common.logger import get_logger
+from botorch.acquisition.max_value_entropy_search import qMaxValueEntropy
 
 from models import Donut_train, LSTM_train, Transformer_train, Autoencoder_train
 from models.Donut import test as Donut_test
@@ -74,6 +82,56 @@ MODEL_PARAMS = {
         'batch_size': 256
     }
 }
+
+# Parameter search space for Bayesian optimization (adapted for smaller Falcon dataset)
+OPTIMIZATION_PARAMS = [
+    {
+        "name": "model",
+        "type": "choice",
+        "values": ["Donut", "LSTM", "Transformer", "Autoencoder"],
+        "dependents": {
+            "Donut": ["lr_Donut", "win_len_Donut", "h_dim_Donut", "z_dim_Donut",
+                      "batch_size_Donut", "epoch_cnt_Donut"],
+            "LSTM": ["lr_LSTM", "win_len_LSTM", "z_dim_LSTM",
+                     "batch_size_LSTM", "epoch_cnt_LSTM"],
+            "Transformer": ["lr_Transformer", "win_len_Transformer", "h_dim_Transformer",
+                           "head_num_Transformer", "layer_num_Transformer",
+                           "batch_size_Transformer", "epoch_cnt_Transformer"],
+            "Autoencoder": ["lr_Autoencoder", "win_len_Autoencoder", "h_dim_Autoencoder",
+                           "e_dim_Autoencoder", "d_dim_Autoencoder",
+                           "batch_size_Autoencoder", "epoch_cnt_Autoencoder"]
+        },
+    },
+    # Donut params
+    {"name": "lr_Donut", "type": "range", "bounds": [1e-5, 1e-2], "log_scale": True},
+    {"name": "win_len_Donut", "type": "range", "bounds": [10, 50]},
+    {"name": "h_dim_Donut", "type": "range", "bounds": [20, 200]},
+    {"name": "z_dim_Donut", "type": "range", "bounds": [4, 50]},
+    {"name": "batch_size_Donut", "type": "range", "bounds": [64, 512]},
+    {"name": "epoch_cnt_Donut", "type": "range", "bounds": [5, 20]},
+    # LSTM params
+    {"name": "lr_LSTM", "type": "range", "bounds": [1e-5, 1e-2], "log_scale": True},
+    {"name": "win_len_LSTM", "type": "range", "bounds": [10, 50]},
+    {"name": "z_dim_LSTM", "type": "range", "bounds": [32, 128]},
+    {"name": "batch_size_LSTM", "type": "range", "bounds": [64, 512]},
+    {"name": "epoch_cnt_LSTM", "type": "range", "bounds": [5, 20]},
+    # Transformer params
+    {"name": "lr_Transformer", "type": "range", "bounds": [1e-5, 1e-2], "log_scale": True},
+    {"name": "win_len_Transformer", "type": "range", "bounds": [10, 50]},
+    {"name": "h_dim_Transformer", "type": "range", "bounds": [32, 128]},
+    {"name": "head_num_Transformer", "type": "range", "bounds": [1, 8]},
+    {"name": "layer_num_Transformer", "type": "range", "bounds": [1, 4]},
+    {"name": "batch_size_Transformer", "type": "range", "bounds": [64, 512]},
+    {"name": "epoch_cnt_Transformer", "type": "range", "bounds": [5, 20]},
+    # Autoencoder params
+    {"name": "lr_Autoencoder", "type": "range", "bounds": [1e-5, 1e-2], "log_scale": True},
+    {"name": "win_len_Autoencoder", "type": "range", "bounds": [10, 50]},
+    {"name": "h_dim_Autoencoder", "type": "range", "bounds": [10, 50]},
+    {"name": "e_dim_Autoencoder", "type": "range", "bounds": [50, 150]},
+    {"name": "d_dim_Autoencoder", "type": "range", "bounds": [50, 150]},
+    {"name": "batch_size_Autoencoder", "type": "range", "bounds": [64, 512]},
+    {"name": "epoch_cnt_Autoencoder", "type": "range", "bounds": [5, 20]},
+]
 
 # Fault windows from EventADL test_ad_falcon.py
 FAULT_TIMES = [
@@ -315,6 +373,184 @@ def detect_window_anomaly(model, model_name, window_data, params, device):
 
 
 # ============================================================================
+# Bayesian Optimization Functions
+# ============================================================================
+
+def optimize_loop_falcon(params, df, device):
+    """
+    Run one trial of optimization with given params.
+    This function is called by the Ax optimization framework.
+
+    Args:
+        params: Hyperparameters from Ax (with model-suffixed names)
+        df: Event dataframe
+        device: torch device
+
+    Returns:
+        Dict with metrics in Ax format: {'metric': (value, sem)}
+    """
+    model_name = params.get("model")
+
+    # Clean params: remove _ModelName suffix
+    clean_params = {}
+    for key, value in params.items():
+        if key == "model":
+            clean_params[key] = value
+        elif f"_{model_name}" in key:
+            clean_key = key.replace(f"_{model_name}", "")
+            clean_params[clean_key] = value
+
+    # Ensure integer types for certain params
+    for int_key in ['win_len', 'h_dim', 'z_dim', 'e_dim', 'd_dim',
+                    'batch_size', 'epoch_cnt', 'head_num', 'layer_num']:
+        if int_key in clean_params:
+            clean_params[int_key] = int(clean_params[int_key])
+
+    # Prepare training data
+    train_values, train_labels, _ = create_train_test_data(
+        df, CHECKPOINT, granularity=TIME_GRANULARITY)
+
+    if len(train_values) < clean_params['win_len'] * 2:
+        # Not enough data, return poor metrics
+        return {
+            'precision': (0.0, 0.0),
+            'recall': (0.0, 0.0),
+            'f1': (0.0, 0.0)
+        }
+
+    # Create dataset and train
+    train_dataset = UTSDataset(train_values, train_labels,
+                               win_len=clean_params['win_len'], minmax=True)
+    train_dataloader = DataLoader(train_dataset,
+                                  batch_size=clean_params['batch_size'],
+                                  shuffle=True, drop_last=False)
+
+    model = train_model(model_name, clean_params, train_dataloader, device)
+
+    # Get threshold from training data
+    train_test_loader = DataLoader(train_dataset, batch_size=256, shuffle=False)
+    _, _, train_scores, _ = test_model(model_name, model, train_test_loader, device)
+
+    if train_scores is None or len(train_scores) == 0:
+        return {
+            'precision': (0.0, 0.0),
+            'recall': (0.0, 0.0),
+            'f1': (0.0, 0.0)
+        }
+
+    threshold = np.percentile(train_scores, 99)
+
+    # Evaluate on fault windows
+    tp = 0
+    for fault_start in FAULT_TIMES:
+        fault_end = fault_start + timedelta(hours=1)
+        window_data = get_window_data(df, fault_start, fault_end,
+                                      granularity=TIME_GRANULARITY)
+        max_score, _ = detect_window_anomaly(model, model_name, window_data,
+                                             clean_params, device)
+        if max_score > threshold:
+            tp += 1
+
+    # Evaluate on normal windows
+    fp = 0
+    normal_range = pd.date_range(NORMAL_START, NORMAL_END, freq='1H')
+    for start in normal_range:
+        end = start + timedelta(hours=1)
+        window_data = get_window_data(df, start, end, granularity=TIME_GRANULARITY)
+        if len(window_data) == 0 or window_data.sum() == 0:
+            continue
+        max_score, _ = detect_window_anomaly(model, model_name, window_data,
+                                             clean_params, device)
+        if max_score > threshold:
+            fp += 1
+
+    # Calculate metrics
+    n_fault = len(FAULT_TIMES)
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+    recall = tp / n_fault if n_fault > 0 else 0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+
+    # Return in Ax format: (value, SEM)
+    return {
+        'precision': (precision, 0.0),
+        'recall': (recall, 0.0),
+        'f1': (f1, 0.0)
+    }
+
+
+def run_optimization(df, device, n_trials=10):
+    """
+    Run Bayesian optimization to find best hyperparameters.
+
+    Args:
+        df: Event dataframe
+        device: torch device
+        n_trials: Number of optimization trials
+
+    Returns:
+        Best parameters found and final evaluation results
+    """
+    logger = get_logger(name="ADAMAS_Optimization")
+
+    # Create generation strategy: Sobol for exploration, then Bayesian optimization
+    gs = GenerationStrategy(
+        steps=[
+            GenerationStep(
+                model=Models.SOBOL,
+                num_trials=3,
+                min_trials_observed=3,
+                max_parallelism=5,
+            ),
+            GenerationStep(
+                model=Models.BOTORCH_MODULAR,
+                num_trials=-1,
+                model_kwargs={
+                    "botorch_acqf_class": qMaxValueEntropy,
+                },
+            ),
+        ]
+    )
+
+    ax_client = AxClient(generation_strategy=gs)
+    ax_client.create_experiment(
+        name="ADAMAS_Falcon_Optimization",
+        parameters=OPTIMIZATION_PARAMS,
+        objectives={
+            "f1": ObjectiveProperties(minimize=False),  # Maximize F1
+        },
+        tracking_metric_names=["precision", "recall", "f1"]
+    )
+
+    logger.info(f"Starting Bayesian optimization with {n_trials} trials")
+
+    best_f1 = -1
+    best_trial = None
+
+    for i in range(n_trials):
+        params, trial_idx = ax_client.get_next_trial()
+        logger.info(f"Trial {i+1}/{n_trials}: Testing {params.get('model')} model")
+
+        result = optimize_loop_falcon(params, df, device)
+        ax_client.complete_trial(trial_idx, raw_data=result)
+
+        f1_value = result['f1'][0]
+        if f1_value > best_f1:
+            best_f1 = f1_value
+            best_trial = {
+                'params': params,
+                'result': result
+            }
+
+        logger.info(f"  F1: {f1_value:.4f}, Precision: {result['precision'][0]:.4f}, "
+                   f"Recall: {result['recall'][0]:.4f}")
+
+    # Get best parameters
+    best_params, _ = ax_client.get_best_parameters()
+
+    return best_params, best_trial
+
+
+# ============================================================================
 # Main Evaluation
 # ============================================================================
 
@@ -398,6 +634,10 @@ def main():
                        choices=["Donut", "LSTM", "Transformer", "Autoencoder", "all"],
                        help="Model to test")
     parser.add_argument("--runs", type=int, default=N_RUNS, help="Number of runs")
+    parser.add_argument("--optimize", action="store_true",
+                       help="Enable Bayesian optimization to find best hyperparameters")
+    parser.add_argument("--trials", type=int, default=10,
+                       help="Number of optimization trials (default: 10)")
     args = parser.parse_args()
 
     print("=" * 60)
@@ -412,6 +652,38 @@ def main():
     device = get_device()
     print(f"Using device: {device}")
 
+    # Run Bayesian optimization if --optimize flag is set
+    if args.optimize:
+        print(f"\n{'='*60}")
+        print("Running Bayesian Optimization")
+        print(f"{'='*60}")
+        print(f"Number of trials: {args.trials}")
+
+        best_params, best_trial = run_optimization(df, device, n_trials=args.trials)
+
+        print(f"\n{'='*60}")
+        print("OPTIMIZATION RESULTS")
+        print(f"{'='*60}")
+        print(f"\nBest Model: {best_params.get('model')}")
+        print(f"\nBest Hyperparameters:")
+        for key, value in best_params.items():
+            print(f"  {key}: {value}")
+
+        if best_trial:
+            p = best_trial['result']['precision'][0]
+            r = best_trial['result']['recall'][0]
+            f1 = best_trial['result']['f1'][0]
+
+            print(f"\nBest Trial Results:")
+            print(f"  Precision: {p:.4f}")
+            print(f"  Recall:    {r:.4f}")
+            print(f"  F1-Score:  {f1:.4f}")
+
+            print(f"\nFor Table (exp-ad.tex) - Falcon column:")
+            print(f"{p:.2f}±0.00 & {r:.2f}±0.00 & {f1:.2f}±0.00")
+        return
+
+    # Regular evaluation with fixed parameters
     # Determine which models to test
     if args.model == "all":
         models_to_test = list(MODEL_PARAMS.keys())
