@@ -388,6 +388,7 @@ def optimize_loop_falcon(params, df, device):
 
     Returns:
         Dict with metrics in Ax format: {'metric': (value, sem)}
+        Also includes 'runtime' key with timing info
     """
     model_name = params.get("model")
 
@@ -406,6 +407,9 @@ def optimize_loop_falcon(params, df, device):
         if int_key in clean_params:
             clean_params[int_key] = int(clean_params[int_key])
 
+    # Start total timing
+    total_start = time.time()
+
     # Prepare training data
     train_values, train_labels, _ = create_train_test_data(
         df, CHECKPOINT, granularity=TIME_GRANULARITY)
@@ -415,7 +419,8 @@ def optimize_loop_falcon(params, df, device):
         return {
             'precision': (0.0, 0.0),
             'recall': (0.0, 0.0),
-            'f1': (0.0, 0.0)
+            'f1': (0.0, 0.0),
+            'runtime': 0.0
         }
 
     # Create dataset and train
@@ -425,7 +430,10 @@ def optimize_loop_falcon(params, df, device):
                                   batch_size=clean_params['batch_size'],
                                   shuffle=True, drop_last=False)
 
+    # Training time
+    train_start = time.time()
     model = train_model(model_name, clean_params, train_dataloader, device)
+    train_time = time.time() - train_start
 
     # Get threshold from training data
     train_test_loader = DataLoader(train_dataset, batch_size=256, shuffle=False)
@@ -435,10 +443,14 @@ def optimize_loop_falcon(params, df, device):
         return {
             'precision': (0.0, 0.0),
             'recall': (0.0, 0.0),
-            'f1': (0.0, 0.0)
+            'f1': (0.0, 0.0),
+            'runtime': time.time() - total_start
         }
 
     threshold = np.percentile(train_scores, 99)
+
+    # Inference time (detection on fault and normal windows)
+    inference_start = time.time()
 
     # Evaluate on fault windows
     tp = 0
@@ -464,6 +476,9 @@ def optimize_loop_falcon(params, df, device):
         if max_score > threshold:
             fp += 1
 
+    inference_time = time.time() - inference_start
+    total_time = time.time() - total_start
+
     # Calculate metrics
     n_fault = len(FAULT_TIMES)
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0
@@ -474,7 +489,10 @@ def optimize_loop_falcon(params, df, device):
     return {
         'precision': (precision, 0.0),
         'recall': (recall, 0.0),
-        'f1': (f1, 0.0)
+        'f1': (f1, 0.0),
+        'runtime': total_time,
+        'train_time': train_time,
+        'inference_time': inference_time
     }
 
 
@@ -488,7 +506,7 @@ def run_optimization(df, device, n_trials=10):
         n_trials: Number of optimization trials
 
     Returns:
-        Best parameters found and final evaluation results
+        Best parameters found, final evaluation results, and runtime statistics
     """
     logger = get_logger(name="ADAMAS_Optimization")
 
@@ -525,13 +543,25 @@ def run_optimization(df, device, n_trials=10):
 
     best_f1 = -1
     best_trial = None
+    all_runtimes = []
 
     for i in range(n_trials):
         params, trial_idx = ax_client.get_next_trial()
         logger.info(f"Trial {i+1}/{n_trials}: Testing {params.get('model')} model")
 
         result = optimize_loop_falcon(params, df, device)
-        ax_client.complete_trial(trial_idx, raw_data=result)
+
+        # Extract only Ax-compatible metrics for complete_trial
+        ax_metrics = {
+            'precision': result['precision'],
+            'recall': result['recall'],
+            'f1': result['f1']
+        }
+        ax_client.complete_trial(trial_idx, raw_data=ax_metrics)
+
+        # Track runtime
+        runtime = result.get('runtime', 0.0)
+        all_runtimes.append(runtime)
 
         f1_value = result['f1'][0]
         if f1_value > best_f1:
@@ -542,12 +572,19 @@ def run_optimization(df, device, n_trials=10):
             }
 
         logger.info(f"  F1: {f1_value:.4f}, Precision: {result['precision'][0]:.4f}, "
-                   f"Recall: {result['recall'][0]:.4f}")
+                   f"Recall: {result['recall'][0]:.4f}, Runtime: {runtime:.3f}s")
 
     # Get best parameters
     best_params, _ = ax_client.get_best_parameters()
 
-    return best_params, best_trial
+    # Runtime statistics
+    runtime_stats = {
+        'mean': np.mean(all_runtimes),
+        'std': np.std(all_runtimes),
+        'all': all_runtimes
+    }
+
+    return best_params, best_trial, runtime_stats
 
 
 # ============================================================================
@@ -558,6 +595,9 @@ def run_evaluation(model_name, seed, df, device):
     """Run single evaluation with a specific model and seed."""
     setup_seed(seed)
     params = MODEL_PARAMS[model_name].copy()
+
+    # Start total timing
+    total_start = time.time()
 
     # Prepare training data
     train_values, train_labels, train_index = create_train_test_data(
@@ -572,8 +612,10 @@ def run_evaluation(model_name, seed, df, device):
     train_dataset = UTSDataset(train_values, train_labels, win_len=params['win_len'], minmax=True)
     train_dataloader = DataLoader(train_dataset, batch_size=params['batch_size'], shuffle=True, drop_last=False)
 
-    # Train model
+    # Train model (with timing)
+    train_start = time.time()
     model = train_model(model_name, params, train_dataloader, device)
+    train_time = time.time() - train_start
 
     # Collect all anomaly scores from training data to determine threshold
     train_test_dataloader = DataLoader(train_dataset, batch_size=256, shuffle=False, drop_last=False)
@@ -584,6 +626,9 @@ def run_evaluation(model_name, seed, df, device):
 
     # Set threshold at 99th percentile of training scores
     threshold = np.percentile(train_scores, 99)
+
+    # Inference time (detection on fault and normal windows)
+    inference_start = time.time()
 
     # Test on fault windows
     tp = 0
@@ -609,6 +654,9 @@ def run_evaluation(model_name, seed, df, device):
         if max_score > threshold:
             fp += 1
 
+    inference_time = time.time() - inference_start
+    total_time = time.time() - total_start
+
     # Calculate metrics
     n_fault = len(FAULT_TIMES)
     n_normal = len(normal_range)
@@ -624,7 +672,10 @@ def run_evaluation(model_name, seed, df, device):
         'tp': tp,
         'fp': fp,
         'n_fault': n_fault,
-        'n_normal': n_normal
+        'n_normal': n_normal,
+        'runtime': total_time,
+        'train_time': train_time,
+        'inference_time': inference_time
     }
 
 
@@ -659,7 +710,7 @@ def main():
         print(f"{'='*60}")
         print(f"Number of trials: {args.trials}")
 
-        best_params, best_trial = run_optimization(df, device, n_trials=args.trials)
+        best_params, best_trial, runtime_stats = run_optimization(df, device, n_trials=args.trials)
 
         print(f"\n{'='*60}")
         print("OPTIMIZATION RESULTS")
@@ -673,14 +724,23 @@ def main():
             p = best_trial['result']['precision'][0]
             r = best_trial['result']['recall'][0]
             f1 = best_trial['result']['f1'][0]
+            best_runtime = best_trial['result'].get('runtime', 0.0)
 
             print(f"\nBest Trial Results:")
             print(f"  Precision: {p:.4f}")
             print(f"  Recall:    {r:.4f}")
             print(f"  F1-Score:  {f1:.4f}")
+            print(f"  Runtime:   {best_runtime:.3f}s")
+
+            print(f"\nRuntime Statistics (across {len(runtime_stats['all'])} trials):")
+            print(f"  Mean: {runtime_stats['mean']:.3f}s")
+            print(f"  Std:  {runtime_stats['std']:.2f}s")
 
             print(f"\nFor Table (exp-ad.tex) - Falcon column:")
             print(f"{p:.2f}±0.00 & {r:.2f}±0.00 & {f1:.2f}±0.00")
+
+            print(f"\nFor Table (tab:rq3-runtime-split) - Falcon column:")
+            print(f"ADAMAS & {runtime_stats['mean']:.3f}±{runtime_stats['std']:.2f}")
         return
 
     # Regular evaluation with fixed parameters
@@ -690,7 +750,7 @@ def main():
     else:
         models_to_test = [args.model]
 
-    best_results = {'precision': [], 'recall': [], 'f1': []}
+    best_results = {'precision': [], 'recall': [], 'f1': [], 'runtime': []}
     best_model = None
     best_f1 = -1
 
@@ -699,7 +759,7 @@ def main():
         print(f"Testing {model_name}")
         print(f"{'='*60}")
 
-        results = {'precision': [], 'recall': [], 'f1': []}
+        results = {'precision': [], 'recall': [], 'f1': [], 'runtime': []}
 
         for run in tqdm(range(args.runs), desc=f"{model_name} runs"):
             seed = 2024 + run
@@ -709,6 +769,7 @@ def main():
                 results['precision'].append(result['precision'])
                 results['recall'].append(result['recall'])
                 results['f1'].append(result['f1'])
+                results['runtime'].append(result['runtime'])
 
         if len(results['f1']) > 0:
             mean_f1 = np.mean(results['f1'])
@@ -716,6 +777,7 @@ def main():
             print(f"  Precision: {np.mean(results['precision']):.2f} +/- {np.std(results['precision']):.2f}")
             print(f"  Recall:    {np.mean(results['recall']):.2f} +/- {np.std(results['recall']):.2f}")
             print(f"  F1-Score:  {mean_f1:.2f} +/- {np.std(results['f1']):.2f}")
+            print(f"  Runtime:   {np.mean(results['runtime']):.3f}s +/- {np.std(results['runtime']):.2f}s")
 
             if mean_f1 > best_f1:
                 best_f1 = mean_f1
@@ -730,6 +792,9 @@ def main():
     print(f"ADAMAS & {np.mean(best_results['precision']):.2f}±{np.std(best_results['precision']):.2f} & "
           f"{np.mean(best_results['recall']):.2f}±{np.std(best_results['recall']):.2f} & "
           f"{np.mean(best_results['f1']):.2f}±{np.std(best_results['f1']):.2f}")
+
+    print(f"\nFor Table (tab:rq3-runtime-split) - Falcon column:")
+    print(f"ADAMAS & {np.mean(best_results['runtime']):.3f}±{np.std(best_results['runtime']):.2f}")
 
 
 if __name__ == "__main__":
